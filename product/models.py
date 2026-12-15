@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+from base64 import urlsafe_b64encode
+from decimal import Decimal
+
+from cryptography.fernet import Fernet, MultiFernet
+from django.conf import settings
 from django.db import models
+from django.core.validators import MinValueValidator
 from django.template.defaultfilters import slugify  # type: ignore
+from django.utils.crypto import salted_hmac
+from django.views.decorators.debug import sensitive_variables
 from ckeditor.fields import RichTextField  # type: ignore
 from cloudinary.models import CloudinaryField
 import re
@@ -31,6 +39,12 @@ class Product(models.Model):
     price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     categories = models.ManyToManyField(Category, related_name='products')
     status = models.BooleanField(default=True)
+    bot_product_id = models.PositiveBigIntegerField(null=True, blank=True, unique=True, editable=False)
+    bot_price_usd = models.DecimalField(max_digits=12, decimal_places=6, null=True, blank=True, editable=False)
+    stock_count = models.PositiveIntegerField(null=True, blank=True, editable=False)
+    unlimited_stock = models.BooleanField(default=False, editable=False)
+    bot_active = models.BooleanField(default=False, editable=False)
+    bot_warranty_info = models.TextField(blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -40,6 +54,59 @@ class Product(models.Model):
     def main_image(self) -> str | None:
         main = self.images.filter(is_main=True).first() or self.images.first()
         return main.image.url if main else None
+
+
+class BotCatalogSettings(models.Model):
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    api_key_ciphertext = models.BinaryField(null=True, editable=False)
+    usd_to_pkr = models.DecimalField(
+        max_digits=10,
+        decimal_places=4,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal('0.0001'))],
+        help_text='Set how many Pakistani rupees equal one US dollar for the storefront.',
+    )
+    last_synced_at = models.DateTimeField(null=True, blank=True, editable=False)
+    next_refresh_at = models.DateTimeField(null=True, blank=True, editable=False)
+    refresh_lease_expires_at = models.DateTimeField(null=True, blank=True, editable=False)
+
+    class Meta:
+        verbose_name = 'Bot catalog settings'
+        verbose_name_plural = 'Bot catalog settings'
+        constraints = [
+            models.CheckConstraint(condition=models.Q(pk=1), name='single_bot_catalog_settings'),
+            models.CheckConstraint(
+                condition=models.Q(usd_to_pkr__isnull=True) | models.Q(usd_to_pkr__gt=0),
+                name='positive_catalog_exchange_rate',
+            ),
+        ]
+
+    @classmethod
+    def load(cls):
+        catalog, _ = cls.objects.get_or_create(pk=1)
+        return catalog
+
+    @staticmethod
+    def _reseller_key_cipher(secret):
+        digest = salted_hmac('product.bot-reseller-key.v1', '', secret=secret, algorithm='sha256').digest()
+        return Fernet(urlsafe_b64encode(digest))
+
+    @sensitive_variables('value')
+    def set_reseller_api_key(self, value):
+        self.api_key_ciphertext = self._reseller_key_cipher(settings.SECRET_KEY).encrypt(value.encode('utf-8'))
+        self.next_refresh_at = None
+        self.refresh_lease_expires_at = None
+
+    def get_reseller_api_key(self):
+        if not self.api_key_ciphertext:
+            return None
+        secrets = [settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS]
+        cipher = MultiFernet([self._reseller_key_cipher(secret) for secret in secrets])
+        return cipher.decrypt(bytes(self.api_key_ciphertext)).decode('utf-8')
+
+    def __str__(self):
+        return 'Bot catalog settings'
 
 
 class ProductImage(models.Model):

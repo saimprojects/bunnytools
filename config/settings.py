@@ -20,6 +20,8 @@ else:
     # Try to load from current directory as fallback
     load_dotenv()
 
+BUNNY_BOT_API_KEY = os.environ.get('BUNNY_BOT_API_KEY', '').strip()
+
 # SECURITY
 SECRET_KEY: str = os.environ.get('DJANGO_SECRET_KEY')
 if not SECRET_KEY:

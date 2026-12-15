@@ -2,7 +2,12 @@
 Serializers to convert model instances into JSON for API responses and
 to validate incoming data for creation and updates.
 """
+from decimal import Decimal
+
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
+
+from .bot_catalog import BotCatalogError
 from .models import (
     Category,
     Product,
@@ -13,6 +18,7 @@ from .models import (
     BankAccount,
     Order,
 )
+from .storefront import live_offer, offer_state, price_in_pkr, storefront_products
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -82,8 +88,32 @@ class ProductSerializer(serializers.ModelSerializer):
         ]
 
     def get_main_image(self, obj):
-        img = obj.images.filter(is_main=True).first() or obj.images.first()
-        return img.image.url if img else None
+        images = [image for image in obj.images.all() if image.image]
+        main = next((image for image in images if image.is_main), images[0] if images else None)
+        return main.image.url if main else None
+
+
+class BotProductSerializer(ProductSerializer):
+    warranty_info = serializers.CharField(source='bot_warranty_info', read_only=True)
+
+    class Meta(ProductSerializer.Meta):
+        fields = [field for field in ProductSerializer.Meta.fields if field != 'plans'] + ['warranty_info']
+
+    plans = None
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data.update(offer_state(
+            price_in_pkr(instance.bot_price_usd, self.context['usd_to_pkr']),
+            instance.stock_count,
+            instance.unlimited_stock,
+        ))
+        return data
+
+
+class InventoryUnavailable(APIException):
+    status_code = 503
+    default_detail = 'Stock and price could not be verified. Please try again shortly.'
 
 
 class WhatsAppSettingsSerializer(serializers.ModelSerializer):
@@ -125,12 +155,25 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         ]
 
     def validate(self, data):
-        # Validate that if plan is selected, amount matches plan price
-        if data.get('plan'):
-            if data['amount'] != data['plan'].price:
-                raise serializers.ValidationError({
-                    'amount': 'Amount does not match the selected plan price'
-                })
+        product = data['product']
+        if not storefront_products().filter(pk=product.pk).exists():
+            raise serializers.ValidationError({'product': 'This product is unavailable.'})
+        if data.get('plan') is not None:
+            raise serializers.ValidationError({'plan': 'This product uses its listed price.'})
+
+        try:
+            offer = live_offer(product)
+        except BotCatalogError as exc:
+            raise InventoryUnavailable() from exc
+
+        if not offer['in_stock']:
+            if offer['stock_count'] is None:
+                raise InventoryUnavailable()
+            raise serializers.ValidationError({'product': 'This product is out of stock.'})
+        if not offer['can_purchase']:
+            raise serializers.ValidationError({'amount': 'Pricing is unavailable. Please contact support.'})
+        if data['amount'] != Decimal(offer['price']):
+            raise serializers.ValidationError({'amount': 'The price changed. Return to the product page to check the current price.'})
         return data
 
 

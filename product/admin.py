@@ -1,33 +1,42 @@
-from django.contrib import admin
-from django.db.models import Count, Q
-from django.utils.html import format_html
-from django.urls import path
-from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt
 import datetime
-import json
+
+from django import forms
+from django.conf import settings
+from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
+from django.db.models import Exists, OuterRef, Subquery
+from django.shortcuts import redirect
+from django.urls import path, reverse
+from django.utils.html import format_html
+from django.utils.decorators import method_decorator
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
+from django.views.decorators.http import require_POST
+
+from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog
 from .models import (
+    BotCatalogSettings,
     Product,
     ProductImage,
     Category,
     Review,
     WhatsAppSettings,
-    ProductPlan,
     BankAccount,
     Order,
 )
+from .storefront import price_in_pkr
+
+
+def reseller_key_status(catalog):
+    if catalog and catalog.api_key_ciphertext:
+        return "Saved in Admin"
+    if settings.BUNNY_BOT_API_KEY:
+        return "Using server environment key"
+    return "Missing"
 
 
 # =========================
 # Inline Admins
 # =========================
-
-class ProductPlanInline(admin.TabularInline):
-    model = ProductPlan
-    extra = 1
-    fields = ("title", "duration_months", "price", "is_active")
-    ordering = ("duration_months",)
-
 
 class ProductImageInline(admin.TabularInline):
     model = ProductImage
@@ -47,63 +56,233 @@ class ReviewInline(admin.TabularInline):
 # Product Admin
 # =========================
 
+class StorefrontImageFilter(admin.SimpleListFilter):
+    title = "storefront image"
+    parameter_name = "storefront_image"
+
+    def lookups(self, request, model_admin):
+        return (("ready", "Image uploaded"), ("missing", "Needs image"))
+
+    def queryset(self, request, queryset):
+        if self.value() == "ready":
+            return queryset.filter(_has_image=True)
+        if self.value() == "missing":
+            return queryset.filter(_has_image=False)
+        return queryset
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
+    change_list_template = "admin/product/product/bot_change_list.html"
     list_display = (
         "title",
-        "plans_count",
-        "images_count",
-        "status",
-        "created_at",
+        "bot_product_id",
+        "price_usd",
+        "price_pkr",
+        "stock_quantity",
+        "listing_state",
     )
-    list_filter = ("status", "categories")
-    search_fields = ("title",)
+    list_filter = (StorefrontImageFilter, "bot_active", "status", "categories")
+    search_fields = ("title", "=bot_product_id")
     filter_horizontal = ("categories",)
-    inlines = [
-        ProductPlanInline,
-        ProductImageInline,
-        ReviewInline,
-    ]
+    inlines = (ProductImageInline, ReviewInline)
+    telegram_fields = (
+        "bot_product_id", "title", "description", "bot_warranty_info", "price_usd",
+        "price_pkr", "stock_quantity", "bot_active",
+    )
+    readonly_fields = (*telegram_fields, "listing_state")
+    fieldsets = (
+        ("Telegram product", {"fields": telegram_fields}),
+        ("Storefront listing", {"fields": ("listing_state", "status", "categories")}),
+    )
     ordering = ("-created_at",)
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
-        return qs.annotate(
-            _plans_count=Count("plans"),
-            _images_count=Count("images"),
+        images = ProductImage.objects.filter(product_id=OuterRef("pk"), image__isnull=False).exclude(image="")
+        exchange_rate = BotCatalogSettings.objects.filter(pk=1).values("usd_to_pkr")
+        return super().get_queryset(request).filter(bot_product_id__isnull=False).annotate(
+            _has_image=Exists(images),
+            _exchange_rate=Subquery(exchange_rate),
         )
 
-    @admin.display(description="Plans")
-    def plans_count(self, obj):
-        return obj._plans_count
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form = super().get_form(request, obj, change=change, **kwargs)
+        if "status" in form.base_fields:
+            form.base_fields["status"].label = "Show on website"
+            form.base_fields["status"].help_text = "The product must also be active in Telegram and have an uploaded image."
+        return form
 
-    @admin.display(description="Images")
-    def images_count(self, obj):
-        return obj._images_count
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        if "status" in form.changed_data:
+            obj.save(update_fields=("status", "updated_at"))
+
+    @admin.display(description="Bot price (USD)", ordering="bot_price_usd", empty_value="—")
+    def price_usd(self, obj):
+        if obj.bot_price_usd is None:
+            return None
+        whole, _, fraction = format(obj.bot_price_usd, ",f").partition(".")
+        return f"${whole}.{fraction.rstrip('0').ljust(2, '0')}"
+
+    @admin.display(description="Website price (PKR)", ordering="bot_price_usd", empty_value="Rate required")
+    def price_pkr(self, obj):
+        price = price_in_pkr(obj.bot_price_usd, obj._exchange_rate)
+        return f"Rs. {price:,.2f}" if price is not None else None
+
+    @admin.display(description="Bot stock", ordering="stock_count")
+    def stock_quantity(self, obj):
+        if obj.unlimited_stock:
+            return "Unlimited"
+        if obj.stock_count is None:
+            return "Unknown"
+        return f"{obj.stock_count:,}" if obj.stock_count else "0 (out of stock)"
+
+    @admin.display(description="Website listing")
+    def listing_state(self, obj):
+        if not obj.bot_active:
+            return "Removed from bot"
+        if not obj._has_image:
+            return "Needs image"
+        return "Published" if obj.status else "Hidden"
+
+    def get_urls(self):
+        return [
+            path(
+                "sync-telegram/",
+                self.admin_site.admin_view(require_POST(self.sync_telegram)),
+                name="product_product_sync_telegram",
+            ),
+            *super().get_urls(),
+        ]
+
+    def sync_telegram(self, request):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        try:
+            result = refresh_catalog(force=True)
+        except BotCatalogError as exc:
+            self.message_user(request, str(exc), level=messages.ERROR)
+        else:
+            if result.refreshed:
+                self.message_user(request, f"Refreshed {result.product_count} Telegram products.", level=messages.SUCCESS)
+            else:
+                self.message_user(request, "A catalog refresh is already in progress.", level=messages.INFO)
+        return redirect(f"{self.admin_site.name}:product_product_changelist")
+
+    def changelist_view(self, request, extra_context=None):
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        sync_error = None
+        poll_enabled = True
+        if request.method == "GET":
+            try:
+                refresh_catalog()
+            except BotCatalogError as exc:
+                sync_error = str(exc)
+                poll_enabled = not isinstance(exc, BotCatalogNotConfigured)
+
+        catalog = BotCatalogSettings.objects.filter(pk=1).first()
+        settings_admin = self.admin_site.get_model_admin(BotCatalogSettings)
+        settings_url = None
+        if catalog and settings_admin.has_change_permission(request, catalog):
+            settings_url = reverse(f"{self.admin_site.name}:product_botcatalogsettings_change", args=[catalog.pk])
+        elif not catalog and settings_admin.has_add_permission(request):
+            settings_url = reverse(f"{self.admin_site.name}:product_botcatalogsettings_add")
+
+        return super().changelist_view(request, extra_context={
+            **(extra_context or {}),
+            "bot_catalog": catalog,
+            "bot_sync_error": sync_error,
+            "bot_poll_enabled": poll_enabled,
+            "bot_can_sync": self.has_change_permission(request),
+            "bot_settings_url": settings_url,
+            "bot_key_status": reseller_key_status(catalog),
+        })
 
 
-# =========================
-# Product Plan Admin
-# =========================
-
-@admin.register(ProductPlan)
-class ProductPlanAdmin(admin.ModelAdmin):
-    list_display = (
-        "product",
-        "title",
-        "duration_display",
-        "price",
-        "is_active",
+class BotCatalogKeyForm(forms.ModelForm):
+    reseller_api_key = forms.CharField(
+        label="Telegram reseller API key",
+        required=False,
+        max_length=256,
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password", "spellcheck": "false"}),
+        help_text="Enter a new key to replace the current one. Leave this blank to keep the current key.",
     )
-    list_filter = ("is_active",)
-    search_fields = ("product__title", "title")
-    ordering = ("product", "duration_months")
 
-    @admin.display(description="Duration")
-    def duration_display(self, obj):
-        if obj.duration_months == 0:
-            return "Lifetime"
-        return f"{obj.duration_months} Month(s)"
+    @sensitive_variables("key")
+    def clean_reseller_api_key(self):
+        key = self.cleaned_data["reseller_api_key"]
+        if key and any(not 33 <= ord(character) <= 126 for character in key):
+            raise forms.ValidationError("Enter a key without spaces or control characters.")
+        return key
+
+
+@admin.register(BotCatalogSettings)
+class BotCatalogSettingsAdmin(admin.ModelAdmin):
+    readonly_fields = ("api_key_status", "last_synced_at")
+    list_display = ("usd_to_pkr", "api_key_status", "last_synced_at")
+
+    @admin.display(description="Reseller API key status")
+    def api_key_status(self, obj):
+        return reseller_key_status(obj)
+
+    def get_fields(self, request, obj=None):
+        key_fields = ("reseller_api_key",) if request.user.is_superuser else ()
+        return ("usd_to_pkr", "api_key_status", *key_fields, "last_synced_at")
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        if request.user.is_superuser:
+            kwargs["form"] = BotCatalogKeyForm
+        return super().get_form(request, obj, change=change, **kwargs)
+
+    @method_decorator(sensitive_post_parameters("reseller_api_key"))
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not BotCatalogSettings.objects.filter(pk=1).exists()
+
+    @method_decorator(sensitive_post_parameters("reseller_api_key"))
+    def add_view(self, request, form_url="", extra_context=None):
+        existing = BotCatalogSettings.objects.filter(pk=1).first()
+        if existing and self.has_change_permission(request, existing):
+            if request.method == "POST":
+                self.message_user(
+                    request,
+                    "Catalog settings already exist. Enter any changes on the settings page.",
+                    level=messages.WARNING,
+                )
+            return redirect(f"{self.admin_site.name}:product_botcatalogsettings_change", existing.pk)
+        return super().add_view(request, form_url, extra_context)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @sensitive_variables("key")
+    def save_model(self, request, obj, form, change):
+        changes = {}
+        if "usd_to_pkr" in form.changed_data:
+            changes["usd_to_pkr"] = obj.usd_to_pkr
+        key = form.cleaned_data.get("reseller_api_key")
+        if key and request.user.is_superuser:
+            obj.set_reseller_api_key(key)
+            changes.update(
+                api_key_ciphertext=obj.api_key_ciphertext,
+                next_refresh_at=obj.next_refresh_at,
+                refresh_lease_expires_at=obj.refresh_lease_expires_at,
+            )
+
+        if change:
+            if changes:
+                obj.save(update_fields=tuple(changes))
+        else:
+            saved, _ = BotCatalogSettings.objects.update_or_create(pk=1, defaults=changes)
+            obj.pk = saved.pk
 
 
 # =========================

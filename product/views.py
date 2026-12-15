@@ -1,19 +1,31 @@
+from decimal import Decimal, InvalidOperation
+import logging
+
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Value
+from django.db.models.functions import Lower, Round
+from django.utils.functional import cached_property
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
-from .models import Category, Product, Review, WhatsAppSettings, ProductPlan, BankAccount, Order
+from rest_framework.pagination import PageNumberPagination
+from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog
+from .models import Category, Product, Review, WhatsAppSettings, BankAccount, Order
 from .serializers import (
     CategorySerializer,
-    ProductSerializer,
+    BotProductSerializer,
+    InventoryUnavailable,
     ReviewSerializer,
     WhatsAppSettingsSerializer,
-    ProductPlanSerializer,
     BankAccountSerializer,
     OrderSerializer,
     OrderCreateSerializer,
     OrderStatusUpdateSerializer,
 )
+from .storefront import current_exchange_rate, live_offer, storefront_products
+
+
+logger = logging.getLogger(__name__)
 
 
 class IsAdminOrReadOnly(permissions.BasePermission):
@@ -32,11 +44,17 @@ class IsAdminUser(permissions.BasePermission):
         return request.user and request.user.is_staff
 
 
+class StoreListPagination(PageNumberPagination):
+    page_size_query_param = 'page_size'
+    max_page_size = 50
+
+
 class CategoryViewSet(viewsets.ModelViewSet):
     """CRUD viewset for categories."""
-    queryset = Category.objects.all()
+    queryset = Category.objects.order_by('pk')
     serializer_class = CategorySerializer
     permission_classes = [IsAdminOrReadOnly]
+    pagination_class = StoreListPagination
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -45,17 +63,87 @@ class CategoryViewSet(viewsets.ModelViewSet):
         return qs
 
 
-class ProductViewSet(viewsets.ModelViewSet):
-    """CRUD viewset for products with public read and admin write access."""
+class ProductViewSet(viewsets.ReadOnlyModelViewSet):
+    """Image-approved products from the Telegram catalog."""
     queryset = Product.objects.all()
-    serializer_class = ProductSerializer
-    permission_classes = [IsAdminOrReadOnly]
+    serializer_class = BotProductSerializer
+    permission_classes = [permissions.AllowAny]
+    pagination_class = StoreListPagination
+    list_ordering = {
+        'newest': ('-created_at', '-pk'),
+        'oldest': ('created_at', 'pk'),
+        'price-low': ('catalog_price', '-created_at', '-pk'),
+        'price-high': ('-catalog_price', '-created_at', '-pk'),
+        'name': (Lower('title'), '-created_at', '-pk'),
+    }
+
+    @cached_property
+    def exchange_rate(self):
+        return current_exchange_rate()
+
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), 'usd_to_pkr': self.exchange_rate}
 
     def get_queryset(self):
-        qs = super().get_queryset().prefetch_related('images', 'reviews', 'categories', 'plans')
-        if self.request.method in permissions.SAFE_METHODS:
-            qs = qs.filter(status=True)
-        return qs
+        if self.action in ('list', 'retrieve'):
+            try:
+                refresh_catalog()
+            except BotCatalogNotConfigured:
+                pass
+            except BotCatalogError as exc:
+                logger.warning('Using the last available Telegram catalog: %s', exc)
+
+        qs = storefront_products().prefetch_related('images', 'reviews', 'categories')
+        if self.action != 'list':
+            return qs
+
+        params = self.request.query_params
+        search = params.get('search', '').strip()
+        if search:
+            qs = qs.filter(Q(title__icontains=search) | Q(description__icontains=search))
+
+        category = params.get('category')
+        if category:
+            matches = Q(categories__slug=category)
+            if category.isascii() and category.isdigit():
+                matches |= Q(categories__pk=category)
+            qs = qs.filter(matches).distinct()
+
+        ordering = params.get('ordering', 'newest')
+        min_price = self.parse_price(params.get('min_price'))
+        max_price = self.parse_price(params.get('max_price'))
+        if min_price is not None or max_price is not None or ordering in ('price-low', 'price-high'):
+            price_field = DecimalField(max_digits=22, decimal_places=10)
+            if self.exchange_rate is None:
+                qs = qs.alias(catalog_price=Value(None, output_field=price_field))
+            else:
+                raw_price = ExpressionWrapper(F('bot_price_usd') * Value(self.exchange_rate), output_field=price_field)
+                qs = qs.alias(catalog_price=Round(raw_price, precision=2))
+        if min_price is not None:
+            qs = qs.filter(catalog_price__gte=min_price)
+        if max_price is not None:
+            qs = qs.filter(catalog_price__lte=max_price)
+
+        return qs.order_by(*self.list_ordering.get(ordering, self.list_ordering['newest']))
+
+    @action(detail=True, methods=['get'])
+    def availability(self, request, pk=None):
+        product = self.get_object()
+        try:
+            offer = live_offer(product)
+        except BotCatalogError as exc:
+            raise InventoryUnavailable() from exc
+        return Response(offer, headers={'Cache-Control': 'no-store'})
+
+    @staticmethod
+    def parse_price(value):
+        if value is None:
+            return None
+        try:
+            amount = Decimal(value)
+        except InvalidOperation:
+            return None
+        return amount if amount.is_finite() and amount >= 0 else None
 
 
 class ReviewViewSet(viewsets.ModelViewSet):
@@ -68,18 +156,6 @@ class ReviewViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset().select_related('product')
         if self.request.method in permissions.SAFE_METHODS:
             qs = qs.filter(status=True)
-        return qs
-
-
-class ProductPlanViewSet(viewsets.ModelViewSet):
-    queryset = ProductPlan.objects.select_related('product')
-    serializer_class = ProductPlanSerializer
-    permission_classes = [IsAdminOrReadOnly]
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        if self.request.method in permissions.SAFE_METHODS:
-            qs = qs.filter(is_active=True)
         return qs
 
 
@@ -161,8 +237,6 @@ class OrderViewSet(viewsets.ModelViewSet):
         """Public endpoint to track order by ID or email. NO AUTH REQUIRED."""
         order_id = request.query_params.get('order_id')
         email = request.query_params.get('email')
-        
-        print(f"🔍 Track request - order_id: {order_id}, email: {email}")  # Debug log
         
         if order_id:
             try:
