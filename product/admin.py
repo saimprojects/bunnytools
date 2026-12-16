@@ -74,15 +74,17 @@ class StorefrontImageFilter(admin.SimpleListFilter):
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
     change_list_template = "admin/product/product/bot_change_list.html"
+    list_editable = ("homepage_circle", "featured", "pinned")
     list_display = (
         "title",
+        *list_editable,
         "bot_product_id",
         "price_usd",
         "price_pkr",
         "stock_quantity",
         "listing_state",
     )
-    list_filter = (StorefrontImageFilter, "bot_active", "status", "categories")
+    list_filter = (StorefrontImageFilter, *list_editable, "bot_active", "status", "categories")
     search_fields = ("title", "=bot_product_id")
     filter_horizontal = ("categories",)
     inlines = (ProductImageInline, ReviewInline)
@@ -93,7 +95,7 @@ class ProductAdmin(admin.ModelAdmin):
     readonly_fields = (*telegram_fields, "listing_state")
     fieldsets = (
         ("Telegram product", {"fields": telegram_fields}),
-        ("Storefront listing", {"fields": ("listing_state", "status", "categories")}),
+        ("Storefront listing", {"fields": ("listing_state", "status", *list_editable, "categories")}),
     )
     ordering = ("-created_at",)
 
@@ -110,6 +112,9 @@ class ProductAdmin(admin.ModelAdmin):
         if "status" in form.base_fields:
             form.base_fields["status"].label = "Show on website"
             form.base_fields["status"].help_text = "The product must also be active in Telegram and have an uploaded image."
+        if "categories" in form.base_fields and obj and not obj.categories.exists():
+            # Telegram imports have no categories until staff assign them.
+            form.base_fields["categories"].required = False
         return form
 
     def has_add_permission(self, request):
@@ -119,8 +124,10 @@ class ProductAdmin(admin.ModelAdmin):
         return False
 
     def save_model(self, request, obj, form, change):
-        if "status" in form.changed_data:
-            obj.save(update_fields=("status", "updated_at"))
+        # Only write storefront choices so concurrent Telegram updates are preserved.
+        changed = [field for field in ("status", *self.list_editable) if field in form.changed_data]
+        if changed:
+            obj.save(update_fields=[*changed, "updated_at"])
 
     @admin.display(description="Bot price (USD)", ordering="bot_price_usd", empty_value="—")
     def price_usd(self, obj):

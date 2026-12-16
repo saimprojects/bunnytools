@@ -97,7 +97,9 @@ class BotProductSerializer(ProductSerializer):
     warranty_info = serializers.CharField(source='bot_warranty_info', read_only=True)
 
     class Meta(ProductSerializer.Meta):
-        fields = [field for field in ProductSerializer.Meta.fields if field != 'plans'] + ['warranty_info']
+        fields = [field for field in ProductSerializer.Meta.fields if field != 'plans'] + [
+            'warranty_info', 'homepage_circle', 'featured', 'pinned',
+        ]
 
     plans = None
 
@@ -109,6 +111,20 @@ class BotProductSerializer(ProductSerializer):
             instance.unlimited_stock,
         ))
         return data
+
+
+class HomepageProductSerializer(ProductSerializer):
+    price = serializers.SerializerMethodField()
+
+    class Meta(ProductSerializer.Meta):
+        fields = [
+            'id', 'title', 'main_image', 'homepage_circle', 'featured',
+            'price', 'stock_count', 'unlimited_stock',
+        ]
+
+    def get_price(self, obj):
+        price = price_in_pkr(obj.bot_price_usd, self.context['usd_to_pkr'])
+        return format(price, '.2f') if price is not None else None
 
 
 class InventoryUnavailable(APIException):

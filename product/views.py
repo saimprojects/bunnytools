@@ -14,6 +14,7 @@ from .models import Category, Product, Review, WhatsAppSettings, BankAccount, Or
 from .serializers import (
     CategorySerializer,
     BotProductSerializer,
+    HomepageProductSerializer,
     InventoryUnavailable,
     ReviewSerializer,
     WhatsAppSettingsSerializer,
@@ -124,7 +125,19 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         if max_price is not None:
             qs = qs.filter(catalog_price__lte=max_price)
 
-        return qs.order_by(*self.list_ordering.get(ordering, self.list_ordering['newest']))
+        return qs.order_by('-pinned', *self.list_ordering.get(ordering, self.list_ordering['newest']))
+
+    @action(detail=False, methods=['get'], serializer_class=HomepageProductSerializer, pagination_class=None)
+    def homepage(self, request):
+        # The hero and featured rows share a single snapshot of the local catalog.
+        products = (
+            storefront_products()
+            .filter(Q(homepage_circle=True) | Q(featured=True))
+            .only('id', 'title', 'homepage_circle', 'featured', 'bot_price_usd', 'stock_count', 'unlimited_stock')
+            .prefetch_related('images')
+            .order_by('-created_at', '-pk')
+        )
+        return Response(self.get_serializer(products, many=True).data)
 
     @action(detail=True, methods=['get'])
     def availability(self, request, pk=None):

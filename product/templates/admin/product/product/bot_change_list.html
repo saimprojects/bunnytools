@@ -44,14 +44,26 @@
   {{ block.super }}
 {% endblock %}
 
+{% block result_list %}
+  {% if cl.formset and cl.result_count %}
+    <div class="d-flex flex-wrap align-items-center mb-2">
+      <button class="btn btn-success mr-2" type="submit" name="_save">Save placements</button>
+      <span>Choose where each product appears. Save before switching pages.</span>
+    </div>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}
+
 {% block extrajs %}
   {{ block.super }}
-  {% if bot_poll_enabled and not is_popup %}
+  {% if bot_poll_enabled and not is_popup and not cl.formset.is_bound %}
     <script>
       window.setInterval(() => {
         const editing = document.activeElement?.matches('input, select, textarea, button, [contenteditable]');
         const dropdownOpen = document.querySelector('.select2-container--open');
-        if (document.visibilityState === 'visible' && !editing && !dropdownOpen) {
+        const unsaved = Array.from(document.querySelectorAll('#changelist-form input[type="checkbox"]'))
+          .some(box => box.checked !== box.defaultChecked);
+        if (document.visibilityState === 'visible' && !editing && !dropdownOpen && !unsaved) {
           window.location.reload();
         }
       }, 60000);
