@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from cryptography.fernet import Fernet, MultiFernet
 from django.conf import settings
+from django.core.files.storage import FileSystemStorage
 from django.db import models
 from django.core.validators import MinValueValidator
 from django.template.defaultfilters import slugify  # type: ignore
@@ -33,6 +34,13 @@ class Category(models.Model):
         return self.name
 
 
+def circle_icon_storage():
+    if getattr(settings, 'CIRCLE_ICON_LOCAL', False):
+        return FileSystemStorage()
+    from cloudinary_storage.storage import MediaCloudinaryStorage
+    return MediaCloudinaryStorage()
+
+
 class Product(models.Model):
     title = models.CharField(max_length=255)
     description = RichTextField()
@@ -40,6 +48,11 @@ class Product(models.Model):
     categories = models.ManyToManyField(Category, related_name='products')
     status = models.BooleanField(default=True)
     homepage_circle = models.BooleanField('Homepage Circle', default=False, db_default=False)
+    circle_icon = models.ImageField(
+        'Circle icon', upload_to='circle-icons/', storage=circle_icon_storage,
+        max_length=255, blank=True, null=True,
+        help_text='Optional. The homepage circle uses this icon if uploaded, otherwise it uses the product image.',
+    )
     featured = models.BooleanField('Featured', default=False, db_default=False)
     pinned = models.BooleanField('Pin on Tools', default=False, db_default=False)
     bot_product_id = models.PositiveBigIntegerField(null=True, blank=True, unique=True, editable=False)

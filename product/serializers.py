@@ -118,9 +118,17 @@ class HomepageProductSerializer(ProductSerializer):
 
     class Meta(ProductSerializer.Meta):
         fields = [
-            'id', 'title', 'main_image', 'homepage_circle', 'featured',
+            'id', 'title', 'main_image', 'homepage_circle', 'circle_icon', 'featured',
             'price', 'stock_count', 'unlimited_stock',
         ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not data['homepage_circle']:
+            data['circle_icon'] = None
+        elif data['circle_icon'] and data['circle_icon'].startswith('http://res.cloudinary.com/'):
+            data['circle_icon'] = data['circle_icon'].replace('http://', 'https://', 1)
+        return data
 
     def get_price(self, obj):
         price = price_in_pkr(obj.bot_price_usd, self.context['usd_to_pkr'])

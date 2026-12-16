@@ -164,8 +164,12 @@ CLOUD_NAME = os.environ.get('CLOUD_NAME')
 API_KEY = os.environ.get('API_KEY')
 API_SECRET = os.environ.get('API_SECRET')
 
-if not all([CLOUD_NAME, API_KEY, API_SECRET]):
-    pass  # Silent fail for production
+CLOUDINARY_STORAGE = {
+    'CLOUD_NAME': CLOUD_NAME,
+    'API_KEY': API_KEY,
+    'API_SECRET': API_SECRET,
+    'SECURE': True,
+}
 
 cloudinary.config(
     cloud_name=CLOUD_NAME,

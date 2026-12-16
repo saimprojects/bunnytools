@@ -133,7 +133,8 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         products = (
             storefront_products()
             .filter(Q(homepage_circle=True) | Q(featured=True))
-            .only('id', 'title', 'homepage_circle', 'featured', 'bot_price_usd', 'stock_count', 'unlimited_stock')
+            .only('id', 'title', 'homepage_circle', 'circle_icon', 'featured',
+                  'bot_price_usd', 'stock_count', 'unlimited_stock')
             .prefetch_related('images')
             .order_by('-created_at', '-pk')
         )

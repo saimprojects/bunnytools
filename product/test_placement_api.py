@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from django.core.files.storage import FileSystemStorage
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -10,6 +11,8 @@ from .models import BotCatalogSettings, Category, Product, ProductImage
 class ProductPlacementAPITests(TestCase):
     def setUp(self):
         self.api = APIClient()
+        self.storage = FileSystemStorage(base_url='/media/')
+        self.enterContext(patch.object(Product._meta.get_field('circle_icon'), 'storage', self.storage))
         BotCatalogSettings.objects.create(usd_to_pkr='275.0000')
 
     def product(self, number, title, *, image=True, price='1.005', **options):
@@ -22,16 +25,17 @@ class ProductPlacementAPITests(TestCase):
 
     @patch('product.views.refresh_catalog')
     def test_homepage_only_includes_selected_visible_products_once(self, refresh):
-        circle = self.product(1, 'Circle', homepage_circle=True, pinned=True)
+        circle = self.product(1, 'Circle', homepage_circle=True, circle_icon='icons/circle.png', pinned=True)
         featured = self.product(2, 'Featured', featured=True, stock_count=0)
-        both = self.product(3, 'Both', homepage_circle=True, featured=True, unlimited_stock=True)
+        both = self.product(3, 'Both', homepage_circle=True, circle_icon='icons/both.png',
+                            featured=True, unlimited_stock=True)
         ProductImage.objects.create(product=both, image='preferred.jpg', is_main=True, ordering=2)
         self.product(4, 'Pin only', pinned=True)
-        self.product(5, 'No picture', image=False, featured=True)
-        self.product(6, 'Hidden', status=False, homepage_circle=True)
+        self.product(5, 'No picture', image=False, featured=True, homepage_circle=True, circle_icon='orphan.png')
+        self.product(6, 'Hidden', status=False, homepage_circle=True, circle_icon='hidden.png')
         archived = self.product(7, 'Archived', featured=True)
         Product.objects.filter(pk=archived.pk).update(bot_active=False)
-        self.product(None, 'Legacy', homepage_circle=True)
+        self.product(None, 'Legacy', homepage_circle=True, circle_icon='legacy.png')
 
         # One product query, one image prefetch and one exchange-rate lookup.
         with self.assertNumQueries(3):
@@ -42,13 +46,44 @@ class ProductPlacementAPITests(TestCase):
         self.assertEqual([p['id'] for p in products], [both.pk, featured.pk, circle.pk])
         self.assertEqual(products[0], {
             'id': both.pk, 'title': 'Both', 'main_image': both.main_image(),
-            'homepage_circle': True, 'featured': True, 'price': '276.38',
+            'homepage_circle': True, 'circle_icon': 'http://testserver/media/icons/both.png',
+            'featured': True, 'price': '276.38',
             'stock_count': None, 'unlimited_stock': True,
         })
         self.assertEqual(products[1]['stock_count'], 0)
         self.assertFalse(products[1]['homepage_circle'])
+        self.assertIsNone(products[1]['circle_icon'])
         self.assertFalse(products[2]['featured'])
         self.assertEqual(products[2]['main_image'], circle.main_image())
+        self.assertEqual(products[2]['circle_icon'], 'http://testserver/media/icons/circle.png')
+
+    def test_circle_works_without_icons_and_inactive_icons_are_not_exposed(self):
+        missing = self.product(1, 'Missing icon', homepage_circle=True)
+        featured = self.product(2, 'Also featured', homepage_circle=True, featured=True, circle_icon='')
+        inactive = self.product(3, 'Unticked', circle_icon='unused.png', featured=True)
+        self.product(4, 'Icon alone', circle_icon='other.png')
+        products = self.api.get('/api/products/homepage/').json()
+        self.assertEqual([item['id'] for item in products], [inactive.pk, featured.pk, missing.pk])
+        for product, item in zip([inactive, featured, missing], products):
+            self.assertEqual(item['featured'], product.featured)
+            self.assertEqual(item['homepage_circle'], product.homepage_circle)
+            self.assertIsNone(item['circle_icon'])
+            self.assertEqual(item['main_image'], product.main_image())
+
+    @patch('product.views.refresh_catalog')
+    def test_cloudinary_icon_is_secure_and_exclusive_to_homepage(self, _refresh):
+        product = self.product(1, 'Circle', homepage_circle=True, circle_icon='icons/brand.png')
+        icon = 'http://res.cloudinary.com/demo/image/upload/icons/brand.png'
+        with patch.object(self.storage, 'url', return_value=icon):
+            item = self.api.get('/api/products/homepage/').json()[0]
+        self.assertEqual(item['circle_icon'], 'https://res.cloudinary.com/demo/image/upload/icons/brand.png')
+        for item in (
+            self.api.get('/api/products/').json()['results'][0],
+            self.api.get(f'/api/products/{product.pk}/').json(),
+        ):
+            self.assertNotIn('circle_icon', item)
+            self.assertEqual(item['main_image'], product.main_image())
+            self.assertEqual([image['image'] for image in item['images']], [product.main_image()])
 
     def test_no_selections_does_not_fall_back_to_latest(self):
         self.product(1, 'Ordinary')

@@ -4,7 +4,7 @@ from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
-from django.db.models import Exists, OuterRef, Subquery
+from django.db.models import Exists, ImageField, OuterRef, Subquery
 from django.shortcuts import redirect
 from django.urls import path, reverse
 from django.utils.html import format_html
@@ -71,10 +71,15 @@ class StorefrontImageFilter(admin.SimpleListFilter):
         return queryset
 
 
+class CircleIconInput(forms.ClearableFileInput):
+    template_name = 'admin/product/product/circle_icon.html'
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
     change_list_template = "admin/product/product/bot_change_list.html"
-    list_editable = ("homepage_circle", "featured", "pinned")
+    formfield_overrides = {ImageField: {"widget": CircleIconInput}}
+    list_editable = ("homepage_circle", "circle_icon", "featured", "pinned")
     list_display = (
         "title",
         *list_editable,
@@ -84,7 +89,7 @@ class ProductAdmin(admin.ModelAdmin):
         "stock_quantity",
         "listing_state",
     )
-    list_filter = (StorefrontImageFilter, *list_editable, "bot_active", "status", "categories")
+    list_filter = (StorefrontImageFilter, "homepage_circle", "featured", "pinned", "bot_active", "status", "categories")
     search_fields = ("title", "=bot_product_id")
     filter_horizontal = ("categories",)
     inlines = (ProductImageInline, ReviewInline)
