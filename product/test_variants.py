@@ -36,6 +36,67 @@ class VariantTests(TestCase):
                     customer_name='Test', customer_email='test@example.org', customer_phone='03000000000',
                     transaction_id='Test', payment_proof=SimpleUploadedFile('test.png', b'image', 'image/png'))
 
+    def test_admin_can_set_and_clear_a_fixed_pkr_price(self):
+        self.client.force_login(get_user_model().objects.create_superuser(username='pricing'))
+        url = reverse('admin:product_product_change', args=[self.main.pk])
+        page = self.client.get(url)
+        self.assertContains(page, 'Website price (PKR)')
+        self.assertContains(page, 'name="price"')
+        self.assertNotContains(page, 'name="bot_price_usd"')
+        data = {
+            'status': 'on', 'featured': 'on', 'bot_price_usd': '900', '_save': 'Save',
+            'images-TOTAL_FORMS': '0', 'images-INITIAL_FORMS': '0',
+            'reviews-TOTAL_FORMS': '0', 'reviews-INITIAL_FORMS': '0',
+            'variants-TOTAL_FORMS': '0', 'variants-INITIAL_FORMS': '0',
+        }
+        for invalid in ('0', '-1', '1.123'):
+            response = self.client.post(url, {**data, 'price': invalid})
+            self.assertIn('price', response.context['adminform'].form.errors)
+        self.assertEqual(self.client.post(url, {**data, 'price': '749.50'}).status_code, 302)
+        self.main.refresh_from_db()
+        self.assertEqual(self.main.price, Decimal('749.50'))
+        self.assertEqual(self.main.bot_price_usd, Decimal('1'))
+        with override_settings(BUNNY_BOT_API_KEY='fixture'), patch('product.bot_catalog._read_catalog', return_value={
+            31: BotProduct(31, 'Base', '', Decimal('2'), 5, False, ''),
+        }):
+            refresh_catalog(force=True)
+        self.assertEqual(self.api.get(self.url).json()['price'], '749.50')
+        self.assertEqual(self.api.get('/api/products/homepage/').json()[0]['price'], '749.50')
+        self.assertContains(self.client.get(reverse('admin:product_product_changelist')), 'Rs. 749.50')
+        self.assertEqual(self.client.post(url, {**data, 'price': ''}).status_code, 302)
+        self.assertEqual(self.api.get(self.url).json()['price'], '600.00')
+
+    @patch('product.storefront.fetch_bot_product')
+    def test_fixed_prices_apply_to_live_checkout_and_linked_options(self, fetch):
+        Product.objects.filter(pk=self.main.pk).update(price='799.99', stock_count=4)
+        Product.objects.filter(pk=self.other.pk).update(price='1250')
+        BotCatalogSettings.objects.update(usd_to_pkr=None)
+        linked = self.main.variants.create(source=self.other)
+        detail = self.api.get(self.url).json()
+        self.assertEqual(detail['price'], '799.99')
+        self.assertEqual(detail['variants'][0]['price'], '1250.00')
+        fetch.return_value = BotProduct(42, 'Plus', '', Decimal('25'), 1, False, '')
+        self.assertEqual(self.api.get(self.url + 'availability/', {'variant': linked.pk}).json()['price'], '1250.00')
+        self.assertEqual(self.api.post('/api/orders/', self.fields(linked, '799.99')).status_code, 400)
+        self.assertEqual(self.api.post('/api/orders/', self.fields(linked, '1250')).status_code, 201)
+        fetch.return_value = BotProduct(31, 'Base', '', Decimal('1'), 1, False, '')
+        self.assertEqual(self.api.get(self.url + 'availability/').json()['price'], '799.99')
+        data = self.fields(linked, '799.99')
+        del data['variant']
+        self.assertEqual(self.api.post('/api/orders/', data).status_code, 201)
+        fetch.return_value = BotProduct(31, 'Base', '', Decimal('1'), 0, False, '')
+        self.assertFalse(self.api.get(self.url + 'availability/').json()['can_purchase'])
+
+    def test_store_sort_and_filters_use_selling_price(self):
+        ProductImage.objects.create(product=self.other, image='other.jpg')
+        Product.objects.filter(pk=self.main.pk).update(price='700.50')
+        def prices(**params):
+            return [p['price'] for p in self.api.get('/api/products/', params).json()['results']]
+        self.assertEqual(prices(ordering='price-low'), ['600.00', '700.50'])
+        self.assertEqual(prices(max_price='650'), ['600.00'])
+        BotCatalogSettings.objects.update(usd_to_pkr=None)
+        self.assertEqual(prices(min_price='700'), ['700.50'])
+
     def test_edit_prefilled_text_and_restore_bot_values(self):
         self.client.force_login(get_user_model().objects.create_superuser(username='editor'))
         url = reverse('admin:product_product_change', args=[self.main.pk])

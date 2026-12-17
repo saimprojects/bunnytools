@@ -1,8 +1,8 @@
 from decimal import Decimal, InvalidOperation
 import logging
 
-from django.db.models import DecimalField, ExpressionWrapper, F, Q, TextField, Value
-from django.db.models.functions import Coalesce, Lower, NullIf, Round
+from django.db.models import DecimalField, Q, TextField, Value
+from django.db.models.functions import Coalesce, Lower, NullIf
 from django.utils.functional import cached_property
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -24,7 +24,7 @@ from .serializers import (
     OrderCreateSerializer,
     OrderStatusUpdateSerializer,
 )
-from .storefront import current_exchange_rate, live_offer, storefront_products, variant_options
+from .storefront import current_exchange_rate, live_offer, storefront_products, variant_options, website_price_expression
 
 
 logger = logging.getLogger(__name__)
@@ -122,12 +122,8 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         min_price = self.parse_price(params.get('min_price'))
         max_price = self.parse_price(params.get('max_price'))
         if min_price is not None or max_price is not None or ordering in ('price-low', 'price-high'):
-            price_field = DecimalField(max_digits=22, decimal_places=10)
-            if self.exchange_rate is None:
-                qs = qs.alias(catalog_price=Value(None, output_field=price_field))
-            else:
-                raw_price = ExpressionWrapper(F('bot_price_usd') * Value(self.exchange_rate), output_field=price_field)
-                qs = qs.alias(catalog_price=Round(raw_price, precision=2))
+            rate = Value(self.exchange_rate, output_field=DecimalField(max_digits=12, decimal_places=4))
+            qs = qs.alias(catalog_price=website_price_expression(rate))
         if min_price is not None:
             qs = qs.filter(catalog_price__gte=min_price)
         if max_price is not None:
@@ -142,7 +138,7 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
             storefront_products()
             .filter(Q(homepage_circle=True) | Q(featured=True))
             .only('id', 'title', 'website_title', 'homepage_circle', 'circle_icon', 'featured',
-                  'bot_price_usd', 'stock_count', 'unlimited_stock')
+                  'price', 'bot_price_usd', 'stock_count', 'unlimited_stock')
             .prefetch_related('images')
             .order_by('-created_at', '-pk')
         )

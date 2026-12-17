@@ -7,7 +7,7 @@
     <section class="card" aria-labelledby="telegram-catalog-status">
       <div class="card-body">
         <h2 class="h5" id="telegram-catalog-status">Telegram catalog</h2>
-        <p class="mb-2">Configure the reseller API key to sync products. Upload images to publish products and set the exchange rate to enable checkout.</p>
+        <p class="mb-2">Upload images to publish products. Open a product to set a fixed website price in PKR, or set an exchange rate for automatic pricing.</p>
         <p class="mb-2"><strong>Reseller API key</strong> {{ bot_key_status }}</p>
         <p class="mb-2">
           <strong>Last successful sync</strong>
@@ -21,7 +21,7 @@
           {% if bot_catalog.usd_to_pkr %}
             <strong>1 USD = Rs. {{ bot_catalog.usd_to_pkr }}</strong>
           {% else %}
-            USD to PKR rate required
+            Set an exchange rate to enable automatic pricing.
           {% endif %}
         </p>
         {% if bot_sync_error %}

@@ -1,6 +1,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db.models import Count, Exists, OuterRef, Q
+from django.db.models import Count, DecimalField, Exists, ExpressionWrapper, F, OuterRef, Q
+from django.db.models.functions import Coalesce, Round
 
 from .bot_catalog import fetch_bot_product
 from .models import BotCatalogSettings, Product, ProductImage
@@ -29,6 +30,19 @@ def price_in_pkr(price_usd, usd_to_pkr):
     return (price_usd * usd_to_pkr).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
 
+def website_price(product, rate, *, live_usd=None):
+    if product.price is not None:
+        return product.price
+    return price_in_pkr(product.bot_price_usd if live_usd is None else live_usd, rate)
+
+
+def website_price_expression(rate):
+    """Match website_price for SQL price filters and ordering."""
+    money = DecimalField(max_digits=22, decimal_places=10)
+    converted = ExpressionWrapper(F('bot_price_usd') * rate, output_field=money)
+    return Coalesce('price', Round(converted, precision=2), output_field=money)
+
+
 def offer_state(price, stock_count, unlimited_stock):
     in_stock = unlimited_stock or (stock_count is not None and stock_count > 0)
     return {
@@ -51,7 +65,7 @@ def variant_options(product):
 def variant_details(variant, rate):
     source = variant.source
     if source:
-        state = offer_state(price_in_pkr(source.bot_price_usd, rate), source.stock_count, source.unlimited_stock)
+        state = offer_state(website_price(source, rate), source.stock_count, source.unlimited_stock)
     else:
         state = offer_state(variant.price_pkr, variant.remaining_stock(), False)
     return {
@@ -72,7 +86,7 @@ def live_offer(product, variant=None):
     if offer is None:
         return offer_state(None, 0, False)
     return offer_state(
-        price_in_pkr(offer.price_usd, current_exchange_rate()),
+        website_price(product, current_exchange_rate(), live_usd=offer.price_usd),
         offer.stock_count,
         offer.unlimited_stock,
     )

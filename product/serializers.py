@@ -20,7 +20,7 @@ from .models import (
     BankAccount,
     Order,
 )
-from .storefront import live_offer, offer_state, price_in_pkr, storefront_products, variant_details, variant_options
+from .storefront import live_offer, offer_state, storefront_products, variant_details, variant_options, website_price
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -110,7 +110,7 @@ class BotProductSerializer(ProductSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         data.update(offer_state(
-            price_in_pkr(instance.bot_price_usd, self.context['usd_to_pkr']),
+            website_price(instance, self.context['usd_to_pkr']),
             instance.stock_count,
             instance.unlimited_stock,
         ))
@@ -145,7 +145,7 @@ class HomepageProductSerializer(ProductSerializer):
         return data
 
     def get_price(self, obj):
-        price = price_in_pkr(obj.bot_price_usd, self.context['usd_to_pkr'])
+        price = website_price(obj, self.context['usd_to_pkr'])
         return format(price, '.2f') if price is not None else None
 
 

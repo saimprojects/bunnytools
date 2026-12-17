@@ -1,11 +1,12 @@
 import datetime
+from decimal import Decimal
 from functools import wraps
 
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
-from django.db.models import Exists, ImageField, OuterRef, Q, Subquery, TextField
+from django.db.models import Exists, F, ImageField, OuterRef, Q, Subquery, TextField
 from django.shortcuts import redirect
 from django.urls import path, reverse
 from django.utils.html import format_html
@@ -26,7 +27,7 @@ from .models import (
     BankAccount,
     Order,
 )
-from .storefront import price_in_pkr
+from .storefront import price_in_pkr, website_price, website_price_expression
 
 
 def reseller_key_status(catalog):
@@ -126,6 +127,11 @@ def handle_icon_upload(view):
 
 class ProductAdminForm(forms.ModelForm):
     text_sources = {'website_title': 'title', 'website_description': 'description'}
+    price = forms.DecimalField(
+        label='Website price (PKR)', required=False, min_value=Decimal('0.01'),
+        max_digits=10, decimal_places=2,
+        widget=forms.NumberInput(attrs={'step': '0.01', 'inputmode': 'decimal'}),
+    )
 
     class Meta:
         model = Product
@@ -138,6 +144,15 @@ class ProductAdminForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if 'price' in self.fields:
+            converted = price_in_pkr(self.instance.bot_price_usd, getattr(self.instance, '_exchange_rate', None))
+            field = self.fields['price']
+            field.help_text = 'Set a fixed selling price in PKR. Bot sync will not change it.'
+            if converted is not None:
+                field.widget.attrs['placeholder'] = f'{converted:.2f}'
+                field.help_text += f' Leave blank to use automatic conversion (currently Rs. {converted:,.2f}).'
+            else:
+                field.help_text += ' Automatic pricing needs a bot price and an exchange rate.'
         for field, original in self.text_sources.items():
             if field not in self.fields:
                 continue
@@ -183,12 +198,12 @@ class ProductAdmin(admin.ModelAdmin):
     inlines = (VariantInline, ProductImageInline, ReviewInline)
     readonly_fields = (
         "bot_product_id", "bot_warranty_info", "price_usd",
-        "price_pkr", "stock_quantity", "bot_active", "listing_state",
+        "stock_quantity", "bot_active", "listing_state",
     )
     fieldsets = (
         ("Telegram product", {
             "fields": ("bot_product_id", "website_title", "website_description", "base_option_label",
-                       "bot_warranty_info", "price_usd", "price_pkr", "stock_quantity", "bot_active"),
+                       "bot_warranty_info", "price_usd", "price", "stock_quantity", "bot_active"),
         }),
         ("Storefront listing", {"fields": ("listing_state", "status", *list_editable, "categories")}),
     )
@@ -224,7 +239,7 @@ class ProductAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         # Only write storefront choices so concurrent Telegram updates are preserved.
-        editable = ("status", "website_title", "website_description", "base_option_label", *self.list_editable)
+        editable = ("status", "website_title", "website_description", "base_option_label", "price", *self.list_editable)
         changed = [field for field in editable if field in form.changed_data]
         if changed:
             obj.save(update_fields=[*changed, "updated_at"])
@@ -236,9 +251,10 @@ class ProductAdmin(admin.ModelAdmin):
         whole, _, fraction = format(obj.bot_price_usd, ",f").partition(".")
         return f"${whole}.{fraction.rstrip('0').ljust(2, '0')}"
 
-    @admin.display(description="Website price (PKR)", ordering="bot_price_usd", empty_value="Rate required")
+    @admin.display(description="Website price (PKR)", ordering=website_price_expression(F('_exchange_rate')),
+                   empty_value="Price required")
     def price_pkr(self, obj):
-        price = price_in_pkr(obj.bot_price_usd, obj._exchange_rate)
+        price = website_price(obj, obj._exchange_rate)
         return f"Rs. {price:,.2f}" if price is not None else None
 
     @admin.display(description="Bot stock", ordering="stock_count")
