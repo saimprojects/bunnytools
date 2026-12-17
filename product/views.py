@@ -1,12 +1,12 @@
 from decimal import Decimal, InvalidOperation
 import logging
 
-from django.db.models import DecimalField, ExpressionWrapper, F, Q, Value
-from django.db.models.functions import Lower, Round
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, TextField, Value
+from django.db.models.functions import Coalesce, Lower, NullIf, Round
 from django.utils.functional import cached_property
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework import viewsets, permissions, status
+from rest_framework import serializers, viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog
@@ -14,6 +14,7 @@ from .models import Category, Product, Review, WhatsAppSettings, BankAccount, Or
 from .serializers import (
     CategorySerializer,
     BotProductSerializer,
+    ProductDetailSerializer,
     HomepageProductSerializer,
     InventoryUnavailable,
     ReviewSerializer,
@@ -23,7 +24,7 @@ from .serializers import (
     OrderCreateSerializer,
     OrderStatusUpdateSerializer,
 )
-from .storefront import current_exchange_rate, live_offer, storefront_products
+from .storefront import current_exchange_rate, live_offer, storefront_products, variant_options
 
 
 logger = logging.getLogger(__name__)
@@ -75,8 +76,11 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         'oldest': ('created_at', 'pk'),
         'price-low': ('catalog_price', '-created_at', '-pk'),
         'price-high': ('-catalog_price', '-created_at', '-pk'),
-        'name': (Lower('title'), '-created_at', '-pk'),
+        'name': (Lower('store_title'), '-created_at', '-pk'),
     }
+
+    def get_serializer_class(self):
+        return ProductDetailSerializer if self.action == 'retrieve' else super().get_serializer_class()
 
     @cached_property
     def exchange_rate(self):
@@ -99,9 +103,13 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
             return qs
 
         params = self.request.query_params
+        qs = qs.alias(
+            store_title=Coalesce(NullIf('website_title', Value('')), 'title'),
+            store_description=Coalesce(NullIf('website_description', Value('', output_field=TextField())), 'description', output_field=TextField()),
+        )
         search = params.get('search', '').strip()
         if search:
-            qs = qs.filter(Q(title__icontains=search) | Q(description__icontains=search))
+            qs = qs.filter(Q(store_title__icontains=search) | Q(store_description__icontains=search))
 
         category = params.get('category')
         if category:
@@ -133,7 +141,7 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         products = (
             storefront_products()
             .filter(Q(homepage_circle=True) | Q(featured=True))
-            .only('id', 'title', 'homepage_circle', 'circle_icon', 'featured',
+            .only('id', 'title', 'website_title', 'homepage_circle', 'circle_icon', 'featured',
                   'bot_price_usd', 'stock_count', 'unlimited_stock')
             .prefetch_related('images')
             .order_by('-created_at', '-pk')
@@ -143,8 +151,14 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['get'])
     def availability(self, request, pk=None):
         product = self.get_object()
+        variant = None
+        if 'variant' in request.query_params:
+            variant_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1).run_validation(request.query_params['variant'])
+            variant = variant_options(product).filter(pk=variant_id).first()
+            if not variant:
+                raise serializers.ValidationError({'variant': 'This option is no longer available.'})
         try:
-            offer = live_offer(product)
+            offer = live_offer(product, variant)
         except BotCatalogError as exc:
             raise InventoryUnavailable() from exc
         return Response(offer, headers={'Cache-Control': 'no-store'})

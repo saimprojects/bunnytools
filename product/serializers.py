@@ -4,6 +4,7 @@ to validate incoming data for creation and updates.
 """
 from decimal import Decimal
 
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework.exceptions import APIException
 
@@ -15,10 +16,11 @@ from .models import (
     Review,
     WhatsAppSettings,
     ProductPlan,
+    ProductVariant,
     BankAccount,
     Order,
 )
-from .storefront import live_offer, offer_state, price_in_pkr, storefront_products
+from .storefront import live_offer, offer_state, price_in_pkr, storefront_products, variant_details, variant_options
 
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -64,6 +66,8 @@ class ProductPlanSerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
+    title = serializers.CharField(source='display_title', read_only=True)
+    description = serializers.CharField(source='display_description', read_only=True)
     images = ProductImageSerializer(many=True, read_only=True)
     reviews = ReviewSerializer(many=True, read_only=True)
     categories = CategorySerializer(many=True, read_only=True)
@@ -111,6 +115,16 @@ class BotProductSerializer(ProductSerializer):
             instance.unlimited_stock,
         ))
         return data
+
+
+class ProductDetailSerializer(BotProductSerializer):
+    variants = serializers.SerializerMethodField()
+
+    class Meta(BotProductSerializer.Meta):
+        fields = [*BotProductSerializer.Meta.fields, 'base_option_label', 'variants']
+
+    def get_variants(self, obj):
+        return [variant_details(item, self.context['usd_to_pkr']) for item in variant_options(obj)]
 
 
 class HomepageProductSerializer(ProductSerializer):
@@ -163,6 +177,8 @@ class BankAccountSerializer(serializers.ModelSerializer):
 
 
 class OrderCreateSerializer(serializers.ModelSerializer):
+    variant = serializers.IntegerField(required=False, min_value=1, max_value=2**63 - 1, write_only=True)
+
     class Meta:
         model = Order
         fields = [
@@ -172,6 +188,7 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             'customer_address',
             'product',
             'plan',
+            'variant',
             'amount',
             'bank_account',
             'transaction_id',
@@ -185,8 +202,19 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         if data.get('plan') is not None:
             raise serializers.ValidationError({'plan': 'This product uses its listed price.'})
 
+        variant_id = data.pop('variant', None)
+        variant = None
+        if variant_id is not None:
+            variant = variant_options(product).filter(pk=variant_id).first()
+            if variant is None:
+                raise serializers.ValidationError({'variant': 'This option is unavailable. Choose another option.'})
+            data.update(variant=variant, variant_label=variant.display_label,
+                        variant_bot_id=variant.source.bot_product_id if variant.source_id else None)
+        elif variant_options(product).exists():
+            data.update(variant_label=product.base_option_label or product.display_title,
+                        variant_bot_id=product.bot_product_id)
         try:
-            offer = live_offer(product)
+            offer = live_offer(product, variant)
         except BotCatalogError as exc:
             raise InventoryUnavailable() from exc
 
@@ -199,6 +227,24 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         if data['amount'] != Decimal(offer['price']):
             raise serializers.ValidationError({'amount': 'The price changed. Return to the product page to check the current price.'})
         return data
+
+    def create(self, validated_data):
+        variant = validated_data.get('variant')
+        if variant is None:
+            return super().create(validated_data)
+        # Serialize reservations for the final manual unit. Never hold a lock during the bot request.
+        with transaction.atomic():
+            current = ProductVariant.objects.select_for_update().filter(
+                pk=variant.pk, product=validated_data['product'], source_id=variant.source_id, active=True,
+            ).first()
+            if not current or current.display_label != validated_data['variant_label']:
+                raise serializers.ValidationError({'variant': 'The option changed. Please refresh the page.'})
+            if current.source_id:
+                if not current.source.bot_active or current.source.bot_product_id != validated_data['variant_bot_id']:
+                    raise serializers.ValidationError({'variant': 'This option is no longer available.'})
+            elif current.price_pkr != validated_data['amount'] or current.remaining_stock() < 1:
+                raise serializers.ValidationError({'variant': 'Price or stock changed. Please refresh the page.'})
+            return super().create(validated_data)
 
 
 class OrderSerializer(serializers.ModelSerializer):
@@ -220,6 +266,7 @@ class OrderSerializer(serializers.ModelSerializer):
             'product_details',
             'plan',
             'plan_details',
+            'variant', 'variant_label',
             'amount',
             'bank_account',
             'bank_account_details',
@@ -232,7 +279,7 @@ class OrderSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['status', 'admin_notes']
+        read_only_fields = ['status', 'admin_notes', 'variant', 'variant_label']
     
     def get_payment_proof_url(self, obj):
         if obj.payment_proof:

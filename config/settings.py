@@ -160,9 +160,12 @@ MEDIA_URL = '/media/'
 DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
 
 # Cloudinary Configuration
-CLOUD_NAME = os.environ.get('CLOUD_NAME')
-API_KEY = os.environ.get('API_KEY')
-API_SECRET = os.environ.get('API_SECRET')
+# Also support Railway environments using CLOUDINARY_URL or CLOUDINARY_*.
+# Read after loading .env and don't overwrite SDK credentials with None.
+cloud_config = cloudinary.Config()
+CLOUD_NAME = os.environ.get('CLOUD_NAME') or cloud_config.cloud_name
+API_KEY = os.environ.get('API_KEY') or cloud_config.api_key
+API_SECRET = os.environ.get('API_SECRET') or cloud_config.api_secret
 
 CLOUDINARY_STORAGE = {
     'CLOUD_NAME': CLOUD_NAME,

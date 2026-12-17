@@ -37,13 +37,19 @@ class Category(models.Model):
 def circle_icon_storage():
     if getattr(settings, 'CIRCLE_ICON_LOCAL', False):
         return FileSystemStorage()
-    from cloudinary_storage.storage import MediaCloudinaryStorage
-    return MediaCloudinaryStorage()
+    from .icon_storage import CircleIconStorage
+    return CircleIconStorage()
 
 
 class Product(models.Model):
     title = models.CharField(max_length=255)
     description = RichTextField()
+    website_title = models.CharField(max_length=255, blank=True, default='', db_default='')
+    website_description = models.TextField(blank=True, default='', db_default='')
+    base_option_label = models.CharField(
+        max_length=255, blank=True, default='', db_default='',
+        help_text='Label for the original bot offer when variants exist, e.g. 1 month.',
+    )
     price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     categories = models.ManyToManyField(Category, related_name='products')
     status = models.BooleanField(default=True)
@@ -67,9 +73,69 @@ class Product(models.Model):
     def __str__(self) -> str:
         return self.title
 
+    @property
+    def display_title(self):
+        return self.website_title or self.title
+
+    @property
+    def display_description(self):
+        return self.website_description or self.description
+
     def main_image(self) -> str | None:
         main = self.images.filter(is_main=True).first() or self.images.first()
         return main.image.url if main else None
+
+
+class ProductVariant(models.Model):
+    product = models.ForeignKey(Product, related_name='variants', on_delete=models.CASCADE)
+    source = models.ForeignKey(
+        Product, related_name='linked_variants', on_delete=models.PROTECT, null=True, blank=True,
+        verbose_name='Bot product', help_text='Choose a bot product to sync its price and stock, or leave blank for manual.',
+    )
+    label = models.CharField(max_length=255, blank=True, help_text='Required for manual options. Defaults to the linked title.')
+    description = models.TextField(blank=True, help_text='Optional website description for this option.')
+    price_pkr = models.DecimalField('Manual price (PKR)', max_digits=10, decimal_places=2, blank=True, null=True,
+                                    validators=[MinValueValidator(Decimal('0.01'))])
+    quantity = models.PositiveIntegerField(
+        'Manual quantity', blank=True, null=True,
+        help_text='Total units allocated. Each non-cancelled website order uses one unit.',
+    )
+    position = models.PositiveIntegerField(default=0)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['position', 'pk']
+        constraints = [
+            models.UniqueConstraint(fields=['product', 'source'], name='unique_bot_variant'),
+            models.CheckConstraint(condition=~models.Q(product=models.F('source')), name='variant_not_parent'),
+        ]
+
+    @property
+    def display_label(self):
+        return self.label or (self.source.display_title if self.source_id else '')
+
+    def clean(self):
+        super().clean()
+        if self.source_id:
+            if self.source_id == self.product_id:
+                raise ValidationError({'source': 'The original product is already an option.'})
+            if self.source.bot_product_id is None:
+                raise ValidationError({'source': 'Choose a Telegram product.'})
+            if self.price_pkr is not None or self.quantity is not None:
+                raise ValidationError('Leave both manual fields empty when using a bot product.')
+        elif not self.label.strip() or self.price_pkr is None or self.quantity is None:
+            raise ValidationError('Manual variants need a label, PKR price and quantity.')
+        if self.pk and type(self).objects.filter(pk=self.pk, orders__isnull=False).exclude(source_id=self.source_id).exists():
+            raise ValidationError('This option has orders. Disable it and create a new option to change its source.')
+
+    def remaining_stock(self):
+        reserved = getattr(self, 'reserved', None)
+        if reserved is None:
+            reserved = self.orders.exclude(status='CANCELLED').count()
+        return max(0, (self.quantity or 0) - reserved)
+
+    def __str__(self):
+        return self.display_label
 
 
 class BotCatalogSettings(models.Model):
@@ -257,6 +323,9 @@ class Order(models.Model):
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='orders')
     plan = models.ForeignKey(ProductPlan, on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
     
+    variant = models.ForeignKey(ProductVariant, on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
+    variant_label = models.CharField(max_length=255, blank=True, default='', db_default='', editable=False)
+    variant_bot_id = models.PositiveBigIntegerField(null=True, editable=False)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     
     bank_account = models.ForeignKey(BankAccount, on_delete=models.SET_NULL, null=True, related_name='orders')

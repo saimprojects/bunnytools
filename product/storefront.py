@@ -1,6 +1,6 @@
 from decimal import Decimal, ROUND_HALF_UP
 
-from django.db.models import Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef, Q
 
 from .bot_catalog import fetch_bot_product
 from .models import BotCatalogSettings, Product, ProductImage
@@ -40,7 +40,34 @@ def offer_state(price, stock_count, unlimited_stock):
     }
 
 
-def live_offer(product):
+def variant_options(product):
+    return product.variants.filter(active=True).filter(
+        Q(source__isnull=True) | Q(source__bot_active=True, source__bot_product_id__isnull=False)
+    ).select_related('source').annotate(
+        reserved=Count('orders', filter=~Q(orders__status='CANCELLED'))
+    )
+
+
+def variant_details(variant, rate):
+    source = variant.source
+    if source:
+        state = offer_state(price_in_pkr(source.bot_price_usd, rate), source.stock_count, source.unlimited_stock)
+    else:
+        state = offer_state(variant.price_pkr, variant.remaining_stock(), False)
+    return {
+        'id': variant.pk,
+        'label': variant.display_label,
+        'description': variant.description or (source.display_description if source else ''),
+        'warranty_info': source.bot_warranty_info if source else '',
+        **state,
+    }
+
+
+def live_offer(product, variant=None):
+    if variant is not None:
+        if not variant.source_id:
+            return offer_state(variant.price_pkr, variant.remaining_stock(), False)
+        product = variant.source
     offer = fetch_bot_product(product.bot_product_id)
     if offer is None:
         return offer_state(None, 0, False)

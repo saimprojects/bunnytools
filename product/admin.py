@@ -1,10 +1,11 @@
 import datetime
+from functools import wraps
 
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
-from django.db.models import Exists, ImageField, OuterRef, Subquery
+from django.db.models import Exists, ImageField, OuterRef, Q, Subquery, TextField
 from django.shortcuts import redirect
 from django.urls import path, reverse
 from django.utils.html import format_html
@@ -13,10 +14,12 @@ from django.views.decorators.debug import sensitive_post_parameters, sensitive_v
 from django.views.decorators.http import require_POST
 
 from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog
+from .icon_storage import IconUploadError
 from .models import (
     BotCatalogSettings,
     Product,
     ProductImage,
+    ProductVariant,
     Category,
     Review,
     WhatsAppSettings,
@@ -71,8 +74,54 @@ class StorefrontImageFilter(admin.SimpleListFilter):
         return queryset
 
 
+class VariantInline(admin.StackedInline):
+    model = ProductVariant
+    fk_name = 'product'
+    extra = 0
+    verbose_name = 'variant'
+    verbose_name_plural = 'Variants'
+    fields = ('source', 'label', ('price_pkr', 'quantity', 'remaining'), 'description', ('position', 'active'))
+    readonly_fields = ('remaining',)
+    formfield_overrides = {
+        TextField: {'widget': forms.Textarea(attrs={'rows': 3})},
+    }
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name != 'source':
+            return super().formfield_for_foreignkey(db_field, request, **kwargs)
+        parent = request.resolver_match.kwargs.get('object_id')
+        choices = Product.objects.filter(bot_product_id__isnull=False)
+        # Keep previously selected items editable even after the bot removes them.
+        choices = choices.filter(Q(bot_active=True) | Q(linked_variants__product_id=parent))
+        kwargs['queryset'] = choices.exclude(pk=parent).order_by('title').distinct()
+        field = super().formfield_for_foreignkey(db_field, request, **kwargs)
+        field.empty_label = 'Manual variant'
+        field.label_from_instance = lambda p: f'#{p.bot_product_id} · {p.title}' + ('' if p.bot_active else ' (removed)')
+        return field
+
+    @admin.display(description='Available')
+    def remaining(self, obj):
+        if not obj or not obj.pk:
+            return '—'
+        if obj.source_id:
+            return 'Synced from bot'
+        return obj.remaining_stock()
+
+
 class CircleIconInput(forms.ClearableFileInput):
     template_name = 'admin/product/product/circle_icon.html'
+
+
+def handle_icon_upload(view):
+    @wraps(view)
+    def wrapped(self, request, *args, **kwargs):
+        try:
+            return view(self, request, *args, **kwargs)
+        except IconUploadError as exc:
+            # Django's admin write transaction has rolled back at this point.
+            self.message_user(request, f'Circle icon upload failed. {exc} Changes were not saved.', messages.ERROR)
+            return redirect(request.get_full_path())
+    return wrapped
 
 
 @admin.register(Product)
@@ -90,9 +139,9 @@ class ProductAdmin(admin.ModelAdmin):
         "listing_state",
     )
     list_filter = (StorefrontImageFilter, "homepage_circle", "featured", "pinned", "bot_active", "status", "categories")
-    search_fields = ("title", "=bot_product_id")
+    search_fields = ("title", "website_title", "=bot_product_id")
     filter_horizontal = ("categories",)
-    inlines = (ProductImageInline, ReviewInline)
+    inlines = (VariantInline, ProductImageInline, ReviewInline)
     telegram_fields = (
         "bot_product_id", "title", "description", "bot_warranty_info", "price_usd",
         "price_pkr", "stock_quantity", "bot_active",
@@ -100,6 +149,10 @@ class ProductAdmin(admin.ModelAdmin):
     readonly_fields = (*telegram_fields, "listing_state")
     fieldsets = (
         ("Telegram product", {"fields": telegram_fields}),
+        ("Website text", {
+            "fields": ("website_title", "website_description", "base_option_label"),
+            "description": "Only shown on this website. Leave a field blank to use the latest Telegram text.",
+        }),
         ("Storefront listing", {"fields": ("listing_state", "status", *list_editable, "categories")}),
     )
     ordering = ("-created_at",)
@@ -130,7 +183,8 @@ class ProductAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         # Only write storefront choices so concurrent Telegram updates are preserved.
-        changed = [field for field in ("status", *self.list_editable) if field in form.changed_data]
+        editable = ("status", "website_title", "website_description", "base_option_label", *self.list_editable)
+        changed = [field for field in editable if field in form.changed_data]
         if changed:
             obj.save(update_fields=[*changed, "updated_at"])
 
@@ -186,6 +240,11 @@ class ProductAdmin(admin.ModelAdmin):
                 self.message_user(request, "A catalog refresh is already in progress.", level=messages.INFO)
         return redirect(f"{self.admin_site.name}:product_product_changelist")
 
+    @handle_icon_upload
+    def changeform_view(self, request, object_id=None, form_url='', extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    @handle_icon_upload
     def changelist_view(self, request, extra_context=None):
         if not self.has_view_or_change_permission(request):
             raise PermissionDenied
@@ -390,7 +449,7 @@ class OrderAdmin(admin.ModelAdmin):
     readonly_fields = (
         "created_at",
         "updated_at",
-        "payment_proof_preview_large",
+        "payment_proof_preview_large", "variant_label", "variant_bot_id",
     )
     fieldsets = (
         ("Customer Information", {
@@ -404,7 +463,7 @@ class OrderAdmin(admin.ModelAdmin):
         ("Order Details", {
             "fields": (
                 "product",
-                "plan",
+                "plan", "variant_label", "variant_bot_id",
                 "amount",
                 "bank_account",
             )
@@ -434,6 +493,8 @@ class OrderAdmin(admin.ModelAdmin):
 
     @admin.display(description="Plan")
     def plan_display(self, obj):
+        if obj.variant_label:
+            return obj.variant_label
         if obj.plan:
             return obj.plan.title
         return "—"
