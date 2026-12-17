@@ -124,13 +124,52 @@ def handle_icon_upload(view):
     return wrapped
 
 
+class ProductAdminForm(forms.ModelForm):
+    text_sources = {'website_title': 'title', 'website_description': 'description'}
+
+    class Meta:
+        model = Product
+        fields = '__all__'
+        labels = {'website_title': 'Title', 'website_description': 'Description'}
+        widgets = {
+            'website_title': forms.TextInput(attrs={'style': 'width: 100%'}),
+            'website_description': forms.Textarea(attrs={'rows': 16, 'style': 'width: 100%'}),
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field, original in self.text_sources.items():
+            if field not in self.fields:
+                continue
+            custom = getattr(self.instance, field)
+            self.initial[field] = custom or getattr(self.instance, original)
+            # Compare against what the editor saw, even if the bot synced during editing.
+            self.fields[field].show_hidden_initial = True
+            self.fields[field].help_text = (
+                'Website edit. Clear and save to restore the latest Telegram text.'
+                if custom else 'Synced from Telegram. Edits here apply only to the website.'
+            )
+
+    def clean(self):
+        data = super().clean()
+        for field, original in self.text_sources.items():
+            if field not in data:
+                continue
+            # Browser textareas submit CRLF even when Telegram supplied LF.
+            value = data[field].replace('\r\n', '\n')
+            source = getattr(self.instance, original).replace('\r\n', '\n').strip()
+            data[field] = '' if value == source else value
+        return data
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
+    form = ProductAdminForm
     change_list_template = "admin/product/product/bot_change_list.html"
     formfield_overrides = {ImageField: {"widget": CircleIconInput}}
     list_editable = ("homepage_circle", "circle_icon", "featured", "pinned")
     list_display = (
-        "title",
+        "listing_title",
         *list_editable,
         "bot_product_id",
         "price_usd",
@@ -142,20 +181,22 @@ class ProductAdmin(admin.ModelAdmin):
     search_fields = ("title", "website_title", "=bot_product_id")
     filter_horizontal = ("categories",)
     inlines = (VariantInline, ProductImageInline, ReviewInline)
-    telegram_fields = (
-        "bot_product_id", "title", "description", "bot_warranty_info", "price_usd",
-        "price_pkr", "stock_quantity", "bot_active",
+    readonly_fields = (
+        "bot_product_id", "bot_warranty_info", "price_usd",
+        "price_pkr", "stock_quantity", "bot_active", "listing_state",
     )
-    readonly_fields = (*telegram_fields, "listing_state")
     fieldsets = (
-        ("Telegram product", {"fields": telegram_fields}),
-        ("Website text", {
-            "fields": ("website_title", "website_description", "base_option_label"),
-            "description": "Only shown on this website. Leave a field blank to use the latest Telegram text.",
+        ("Telegram product", {
+            "fields": ("bot_product_id", "website_title", "website_description", "base_option_label",
+                       "bot_warranty_info", "price_usd", "price_pkr", "stock_quantity", "bot_active"),
         }),
         ("Storefront listing", {"fields": ("listing_state", "status", *list_editable, "categories")}),
     )
     ordering = ("-created_at",)
+
+    @admin.display(description='Title')
+    def listing_title(self, obj):
+        return obj.display_title
 
     def get_queryset(self, request):
         images = ProductImage.objects.filter(product_id=OuterRef("pk"), image__isnull=False).exclude(image="")

@@ -36,6 +36,44 @@ class VariantTests(TestCase):
                     customer_name='Test', customer_email='test@example.org', customer_phone='03000000000',
                     transaction_id='Test', payment_proof=SimpleUploadedFile('test.png', b'image', 'image/png'))
 
+    def test_edit_prefilled_text_and_restore_bot_values(self):
+        self.client.force_login(get_user_model().objects.create_superuser(username='editor'))
+        url = reverse('admin:product_product_change', args=[self.main.pk])
+        original = '<tg-emoji emoji-id="123">⭐</tg-emoji>\nOriginal'
+        Product.objects.filter(pk=self.main.pk).update(description=original)
+        page = self.client.get(url)
+        form = page.context['adminform'].form
+        self.assertEqual(form['website_title'].value(), 'Base')
+        self.assertEqual(form['website_description'].value(), original)
+        self.assertContains(page, 'name="initial-website_description"')
+        self.assertContains(page, 'name="initial-website_title"')
+        data = {
+            'status': 'on', 'featured': 'on', '_save': 'Save',
+            'website_title': 'Edited', 'initial-website_title': 'Base',
+            'website_description': original.replace('\n', '\r\n'),
+            'initial-website_description': original.replace('\n', '\r\n'),
+            'images-TOTAL_FORMS': '0', 'images-INITIAL_FORMS': '0',
+            'reviews-TOTAL_FORMS': '0', 'reviews-INITIAL_FORMS': '0',
+            'variants-TOTAL_FORMS': '0', 'variants-INITIAL_FORMS': '0',
+        }
+        # An unrelated edit must not freeze the previous bot description.
+        Product.objects.filter(pk=self.main.pk).update(description='New description')
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.main.refresh_from_db()
+        self.assertEqual(self.main.title, 'Base')
+        self.assertEqual(self.main.display_title, 'Edited')
+        self.assertEqual(self.main.website_description, '')
+        self.assertEqual(self.main.display_description, 'New description')
+        self.assertContains(self.client.get(reverse('admin:product_product_changelist')), 'Edited')
+        data.update({'initial-website_title': 'Edited', 'website_title': '',
+                     'initial-website_description': 'New description', 'website_description': original})
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.main.refresh_from_db()
+        self.assertEqual(self.main.website_title, '')
+        self.assertEqual(self.main.description, 'New description')
+        self.assertEqual(self.main.display_description, original)
+        self.assertEqual(self.client.get(url).context['adminform'].form['website_description'].value(), original)
+
     def test_inline_and_storefront_overrides_survive_refresh(self):
         self.client.force_login(get_user_model().objects.create_superuser(username='tester'))
         url = reverse('admin:product_product_change', args=[self.main.pk])
