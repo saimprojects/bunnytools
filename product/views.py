@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
 import logging
 
-from django.db.models import DecimalField, Q, TextField, Value
+from django.db.models import Avg, Count, DecimalField, OuterRef, Q, Subquery, TextField, Value
 from django.db.models.functions import Coalesce, Lower, NullIf
 from django.utils.functional import cached_property
 from rest_framework.views import APIView
@@ -9,11 +9,12 @@ from rest_framework.response import Response
 from rest_framework import serializers, viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
-from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog
-from .models import Category, Product, Review, WhatsAppSettings, BankAccount, Order
+from .bot_catalog import BotCatalogError, BotCatalogNotConfigured, refresh_catalog, schedule_catalog_refresh
+from .models import Category, Product, ProductImage, Review, WhatsAppSettings, BankAccount, Order
 from .serializers import (
     CategorySerializer,
     BotProductSerializer,
+    ProductCardSerializer,
     ProductDetailSerializer,
     HomepageProductSerializer,
     InventoryUnavailable,
@@ -79,7 +80,13 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         'name': (Lower('store_title'), '-created_at', '-pk'),
     }
 
+    @property
+    def cards_only(self):
+        return self.action == 'list' and self.request.query_params.get('view') == 'cards'
+
     def get_serializer_class(self):
+        if self.cards_only:
+            return ProductCardSerializer
         return ProductDetailSerializer if self.action == 'retrieve' else super().get_serializer_class()
 
     @cached_property
@@ -90,7 +97,9 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
         return {**super().get_serializer_context(), 'usd_to_pkr': self.exchange_rate}
 
     def get_queryset(self):
-        if self.action in ('list', 'retrieve'):
+        if self.cards_only:
+            schedule_catalog_refresh()
+        elif self.action in ('list', 'retrieve'):
             try:
                 refresh_catalog()
             except BotCatalogNotConfigured:
@@ -98,7 +107,19 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
             except BotCatalogError as exc:
                 logger.warning('Using the last available Telegram catalog: %s', exc)
 
-        qs = storefront_products().prefetch_related('images', 'reviews', 'categories')
+        qs = storefront_products().prefetch_related('categories')
+        if self.cards_only:
+            images = (ProductImage.objects.filter(product_id=OuterRef('pk'), image__isnull=False)
+                      .exclude(image='').order_by('-is_main', 'ordering', 'pk'))
+            published = Q(reviews__status=True, reviews__rating__range=(1, 5))
+            qs = qs.only('id', 'title', 'website_title', 'price', 'bot_price_usd',
+                         'stock_count', 'unlimited_stock').annotate(
+                card_image=Subquery(images.values('image')[:1]),
+                rating=Avg('reviews__rating', filter=published),
+                review_count=Count('reviews', filter=published, distinct=True),
+            )
+        else:
+            qs = qs.prefetch_related('images', 'reviews')
         if self.action != 'list':
             return qs
 

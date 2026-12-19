@@ -117,6 +117,17 @@ class BotProductSerializer(ProductSerializer):
         return data
 
 
+class ProductCardSerializer(BotProductSerializer):
+    rating = serializers.FloatField(read_only=True)
+    review_count = serializers.IntegerField(read_only=True)
+
+    class Meta(BotProductSerializer.Meta):
+        fields = ['id', 'title', 'price', 'main_image', 'categories', 'rating', 'review_count']
+
+    def get_main_image(self, obj):
+        return obj.card_image.url if obj.card_image else None
+
+
 class ProductDetailSerializer(BotProductSerializer):
     variants = serializers.SerializerMethodField()
 

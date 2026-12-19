@@ -4,7 +4,7 @@ from django.core.files.storage import FileSystemStorage
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from .models import BotCatalogSettings, Category, Product, ProductImage
+from .models import BotCatalogSettings, Category, Product, ProductImage, Review
 
 
 @override_settings(BUNNY_BOT_API_KEY='')
@@ -22,6 +22,31 @@ class ProductPlacementAPITests(TestCase):
         if image:
             ProductImage.objects.create(product=item, image=f'product-{number}.jpg')
         return item
+
+    @patch('product.views.refresh_catalog')
+    @patch('product.views.schedule_catalog_refresh')
+    def test_cards_read_snapshot_without_waiting_for_bot(self, schedule, refresh):
+        product = self.product(1, 'Bot', website_title='Edited', pinned=True, stock_count=3)
+        product.categories.add(Category.objects.create(name='AI'))
+        ProductImage.objects.create(product=product, image='preferred.jpg', is_main=True, ordering=2)
+        Review.objects.create(product=product, customer_name='A', rating=4)
+        Review.objects.create(product=product, customer_name='B', rating=1, status=False)
+        self.product(2, 'Second', stock_count=0)
+        self.product(3, 'Hidden', image=False)
+        with self.assertNumQueries(4):
+            response = self.api.get('/api/products/', {'view': 'cards', 'ordering': 'price-low'})
+        schedule.assert_called_once()
+        refresh.assert_not_called()
+        first, second = response.json()['results']
+        self.assertEqual(first['title'], 'Edited')
+        self.assertEqual(first['main_image'], product.main_image())
+        self.assertEqual(first['categories'][0]['name'], 'AI')
+        self.assertEqual((first['rating'], first['review_count']), (4, 1))
+        self.assertEqual(first['price'], '276.38')
+        self.assertFalse(second['in_stock'])
+        self.assertFalse({'description', 'reviews', 'images', 'warranty_info'} & first.keys())
+        filtered = self.api.get('/api/products/', {'view': 'cards', 'search': 'Edited', 'category': 'ai'})
+        self.assertEqual(filtered.json()['results'], [first])
 
     @patch('product.views.refresh_catalog')
     def test_homepage_only_includes_selected_visible_products_once(self, refresh):

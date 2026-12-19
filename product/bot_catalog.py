@@ -1,13 +1,15 @@
 import json
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from time import monotonic
+from threading import Lock, Thread
 
 import requests
 from cryptography.fernet import InvalidToken
 from django.conf import settings
-from django.db import transaction
+from django.db import connections, transaction
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 
@@ -16,6 +18,8 @@ from .models import BotCatalogSettings, Product
 
 PRODUCTS_URL = 'https://bunnytoolsbot.tech/api/v1/products'
 REFRESH_INTERVAL = timedelta(seconds=60)
+_refresh_lock = Lock()
+_next_check = 0
 REFRESH_LEASE = timedelta(seconds=30)
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 HTTP_TIMEOUT = (2, 4)
@@ -254,3 +258,24 @@ def refresh_catalog(*, force=False):
         return CatalogRefreshResult(refreshed=True, product_count=len(snapshot))
     finally:
         BotCatalogSettings.objects.filter(pk=1, refresh_lease_expires_at=lease).update(refresh_lease_expires_at=None)
+
+
+def schedule_catalog_refresh():
+    """Serve cards from the mirror while one worker checks the shared refresh lease."""
+    global _next_check
+    with _refresh_lock:
+        if monotonic() < _next_check:
+            return
+        _next_check = monotonic() + REFRESH_INTERVAL.total_seconds()
+        Thread(target=_refresh_in_background, name='catalog-refresh', daemon=True).start()
+
+
+def _refresh_in_background():
+    try:
+        refresh_catalog()
+    except BotCatalogNotConfigured:
+        pass
+    except BotCatalogError as exc:
+        logging.getLogger(__name__).warning('Using the last available Telegram catalog: %s', exc)
+    finally:
+        connections.close_all()
