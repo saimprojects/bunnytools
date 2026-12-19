@@ -56,7 +56,7 @@ def offer_state(price, stock_count, unlimited_stock):
 
 def variant_options(product):
     return product.variants.filter(active=True).filter(
-        Q(source__isnull=True) | Q(source__bot_active=True, source__bot_product_id__isnull=False)
+        Q(source__isnull=True) | Q(source__status=True, source__bot_active=True, source__bot_product_id__isnull=False)
     ).select_related('source').annotate(
         reserved=Count('orders', filter=~Q(orders__status='CANCELLED'))
     )

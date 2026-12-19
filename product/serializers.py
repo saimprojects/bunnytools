@@ -251,7 +251,8 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             if not current or current.display_label != validated_data['variant_label']:
                 raise serializers.ValidationError({'variant': 'The option changed. Please refresh the page.'})
             if current.source_id:
-                if not current.source.bot_active or current.source.bot_product_id != validated_data['variant_bot_id']:
+                if (not current.source.status or not current.source.bot_active
+                        or current.source.bot_product_id != validated_data['variant_bot_id']):
                     raise serializers.ValidationError({'variant': 'This option is no longer available.'})
             elif current.price_pkr != validated_data['amount'] or current.remaining_stock() < 1:
                 raise serializers.ValidationError({'variant': 'Price or stock changed. Please refresh the page.'})

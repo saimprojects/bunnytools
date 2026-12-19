@@ -3,6 +3,9 @@
 {% block content_title %}Telegram products{% endblock %}
 
 {% block content %}
+  {% if bot_can_sync and not is_popup %}
+    <form id="product-visibility" method="post">{% csrf_token %}</form>
+  {% endif %}
   <div class="col-12">
     <section class="card" aria-labelledby="telegram-catalog-status">
       <div class="card-body">
@@ -56,14 +59,23 @@
 
 {% block extrajs %}
   {{ block.super }}
+  <script>
+    function hasUnsavedPlacements() {
+      return Array.from(document.querySelectorAll('#changelist-form input'))
+        .some(input => input.files?.length || input.checked !== input.defaultChecked);
+    }
+    document.getElementById('product-visibility')?.addEventListener('submit', event => {
+      if (hasUnsavedPlacements() && !window.confirm('Discard unsaved placements and change product visibility?')) {
+        event.preventDefault();
+      }
+    });
+  </script>
   {% if bot_poll_enabled and not is_popup and not cl.formset.is_bound %}
     <script>
       window.setInterval(() => {
         const editing = document.activeElement?.matches('input, select, textarea, button, [contenteditable]');
         const dropdownOpen = document.querySelector('.select2-container--open');
-        const unsaved = Array.from(document.querySelectorAll('#changelist-form input'))
-          .some(input => input.files?.length || input.checked !== input.defaultChecked);
-        if (document.visibilityState === 'visible' && !editing && !dropdownOpen && !unsaved) {
+        if (document.visibilityState === 'visible' && !editing && !dropdownOpen && !hasUnsavedPlacements()) {
           window.location.reload();
         }
       }, 60000);

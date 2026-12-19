@@ -212,6 +212,30 @@ class VariantTests(TestCase):
         self.assertEqual(self.api.get(self.url).json()['variants'][0]['stock_count'], 1)
         fetch.assert_not_called()
 
+    @patch('product.views.schedule_catalog_refresh')
+    @patch('product.storefront.fetch_bot_product')
+    def test_inactive_product_hidden_and_blocked_even_as_variant(self, fetch, _schedule):
+        linked = self.main.variants.create(source=self.other)
+        ProductImage.objects.create(product=self.other, image='other.jpg')
+        Product.objects.filter(pk=self.other.pk).update(status=False, featured=True, homepage_circle=True)
+        url = f'/api/products/{self.other.pk}/'
+        for path in (url, url + 'availability/'):
+            self.assertEqual(self.api.get(path).status_code, 404)
+        for path in ('/api/products/', '/api/products/?view=cards'):
+            self.assertEqual([p['id'] for p in self.api.get(path).json()['results']], [self.main.pk])
+        self.assertEqual([p['id'] for p in self.api.get('/api/products/homepage/').json()], [self.main.pk])
+        self.assertEqual(self.api.get(self.url).json()['variants'], [])
+        self.assertEqual(self.api.get(self.url + 'availability/', {'variant': linked.pk}).status_code, 400)
+        self.assertEqual(self.api.post('/api/orders/', self.fields(linked)).status_code, 400)
+        data = self.fields(linked)
+        data.pop('variant')
+        data['product'] = self.other.pk
+        self.assertEqual(self.api.post('/api/orders/', data).status_code, 400)
+        fetch.assert_not_called()
+        self.assertFalse(Order.objects.exists())
+        Product.objects.filter(pk=self.other.pk).update(status=True)
+        self.assertEqual(self.api.get(self.url).json()['variants'][0]['id'], linked.pk)
+
     def test_unavailable_or_foreign_variants_cannot_be_purchased(self):
         foreign = self.other.variants.create(label='Elsewhere', price_pkr=100, quantity=1)
         disabled = self.main.variants.create(label='Off', price_pkr=100, quantity=1, active=False)

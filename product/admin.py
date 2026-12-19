@@ -6,6 +6,7 @@ from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
+from django.http import Http404
 from django.db.models import Exists, F, ImageField, OuterRef, Q, Subquery, TextField
 from django.shortcuts import redirect
 from django.urls import path, reverse
@@ -97,7 +98,14 @@ class VariantInline(admin.StackedInline):
         kwargs['queryset'] = choices.exclude(pk=parent).order_by('title').distinct()
         field = super().formfield_for_foreignkey(db_field, request, **kwargs)
         field.empty_label = 'Manual variant'
-        field.label_from_instance = lambda p: f'#{p.bot_product_id} · {p.title}' + ('' if p.bot_active else ' (removed)')
+
+        def source_label(product):
+            label = f'#{product.bot_product_id} · {product.title}'
+            if not product.bot_active:
+                return f'{label} (removed)'
+            return label if product.status else f'{label} (inactive)'
+
+        field.label_from_instance = source_label
         return field
 
     @admin.display(description='Available')
@@ -213,6 +221,23 @@ class ProductAdmin(admin.ModelAdmin):
     def listing_title(self, obj):
         return obj.display_title
 
+    def get_list_display(self, request):
+        columns = super().get_list_display(request)
+        if not self.has_change_permission(request) or "_popup" in request.GET:
+            return columns
+        return (columns[0], "visibility_button", *columns[1:])
+
+    @admin.display(description="Website", ordering="status")
+    def visibility_button(self, obj):
+        label = "Make Inactive" if obj.status else "Activate"
+        return format_html(
+            '<button type="submit" form="product-visibility" name="{}" value="{}" '
+            'class="btn btn-sm {} text-nowrap" aria-label="{} · {}">{}</button>',
+            "_deactivate" if obj.status else "_activate", obj.pk,
+            "btn-outline-danger" if obj.status else "btn-outline-success",
+            label, obj.display_title, label,
+        )
+
     def get_queryset(self, request):
         images = ProductImage.objects.filter(product_id=OuterRef("pk"), image__isnull=False).exclude(image="")
         exchange_rate = BotCatalogSettings.objects.filter(pk=1).values("usd_to_pkr")
@@ -225,7 +250,10 @@ class ProductAdmin(admin.ModelAdmin):
         form = super().get_form(request, obj, change=change, **kwargs)
         if "status" in form.base_fields:
             form.base_fields["status"].label = "Show on website"
-            form.base_fields["status"].help_text = "The product must also be active in Telegram and have an uploaded image."
+            form.base_fields["status"].help_text = (
+                "Uncheck to make this product inactive, including as a linked variant. "
+                "Publishing a standalone product also requires a Telegram listing and an image."
+            )
         if "categories" in form.base_fields and obj and not obj.categories.exists():
             # Telegram imports have no categories until staff assign them.
             form.base_fields["categories"].required = False
@@ -267,11 +295,26 @@ class ProductAdmin(admin.ModelAdmin):
 
     @admin.display(description="Website listing")
     def listing_state(self, obj):
+        if not obj.status:
+            return "Inactive"
         if not obj.bot_active:
             return "Removed from bot"
         if not obj._has_image:
             return "Needs image"
-        return "Published" if obj.status else "Hidden"
+        return "Published"
+
+    def set_visibility(self, request, active):
+        product = self.get_object(request, request.POST["_activate" if active else "_deactivate"])
+        if product is None:
+            raise Http404
+        if not self.has_change_permission(request, product):
+            raise PermissionDenied
+        if product.status != active:
+            product.status = active
+            product.save(update_fields=["status", "updated_at"])
+            self.log_change(request, product, [{"changed": {"fields": ["Show on website"]}}])
+        self.message_user(request, f"{product.display_title} — {self.listing_state(product)}.", messages.SUCCESS)
+        return redirect(request.get_full_path())
 
     def get_urls(self):
         return [
@@ -305,6 +348,8 @@ class ProductAdmin(admin.ModelAdmin):
     def changelist_view(self, request, extra_context=None):
         if not self.has_view_or_change_permission(request):
             raise PermissionDenied
+        if request.method == "POST" and ("_activate" in request.POST or "_deactivate" in request.POST):
+            return self.set_visibility(request, active="_activate" in request.POST)
         sync_error = None
         poll_enabled = True
         if request.method == "GET":

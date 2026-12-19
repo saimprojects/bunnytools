@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from cloudinary.exceptions import AuthorizationRequired, Error
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.core.files.storage import InMemoryStorage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
@@ -30,6 +31,43 @@ class ProductPlacementAdminTests(TestCase):
     def setUp(self):
         self.enterContext(patch.object(Product._meta.get_field('circle_icon'), 'storage', InMemoryStorage()))
         self.client.force_login(self.staff)
+
+    @patch('product.admin.refresh_catalog')
+    def test_product_visibility_buttons_preserve_placements_and_filters(self, _refresh):
+        self.product.images.create(image='example.jpg', is_main=True)
+        Product.objects.filter(pk=self.product.pk).update(
+            homepage_circle=True, featured=True, pinned=True, price=1200,
+        )
+        url = reverse('admin:product_product_changelist') + '?q=Tool'
+        page = self.client.get(url)
+        self.assertContains(page, 'id="product-visibility"')
+        self.assertContains(page, f'form="product-visibility" name="_deactivate" value="{self.product.pk}"')
+        for _ in range(2):
+            response = self.client.post(url, {'_deactivate': self.product.pk})
+            self.assertRedirects(response, url, fetch_redirect_response=False)
+        self.product.refresh_from_db()
+        self.assertFalse(self.product.status)
+        self.assertTrue(self.product.bot_active)
+        self.assertTrue(self.product.homepage_circle and self.product.featured and self.product.pinned)
+        self.assertEqual(self.product.price, 1200)
+        self.assertEqual(self.product.images.count(), 1)
+        self.assertEqual(self.client.get('/api/products/homepage/').json(), [])
+        page = self.client.get(url)
+        self.assertContains(page, f'name="_activate" value="{self.product.pk}"')
+        self.assertContains(page, 'Inactive')
+        self.client.post(url, {'_activate': self.product.pk})
+        self.assertEqual(self.client.get('/api/products/homepage/').json()[0]['id'], self.product.pk)
+
+    @patch('product.admin.refresh_catalog')
+    def test_view_only_staff_cannot_change_visibility(self, _refresh):
+        viewer = get_user_model().objects.create_user(username='viewer', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(content_type__app_label='product', codename='view_product'))
+        self.client.force_login(viewer)
+        url = reverse('admin:product_product_changelist')
+        self.assertNotContains(self.client.get(url), 'name="_deactivate"')
+        self.assertEqual(self.client.post(url, {'_deactivate': self.product.pk}).status_code, 403)
+        self.product.refresh_from_db()
+        self.assertTrue(self.product.status)
 
     @patch('cloudinary.uploader.upload')
     def test_single_product_icon_failure_rolls_back_and_can_retry(self, upload):
